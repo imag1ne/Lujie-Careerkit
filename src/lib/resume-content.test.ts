@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { coerceResumeContent, normalizeResumeContent } from "./resume-content";
+import { coerceResumeContent, normalizeResumeContent, resumeContentFromText, resumeContentInputSchema } from "./resume-content";
 import type { ResumeContent } from "./types";
 
 const emptyResume: ResumeContent = {
@@ -27,6 +27,31 @@ describe("resume content normalization", () => {
 
     expect(normalized.basics.phone).toBe("18379185091");
     expect(normalized.basics.email).toBe("858653164@qq.com");
+  });
+
+  it("keeps imported summaries separate from self evaluations", () => {
+    const normalized = resumeContentFromText("resume.txt", [
+      "张三",
+      "后端工程师",
+      "个人总结",
+      "专注后端开发。",
+      "自我评价",
+      "工程基础扎实。",
+    ].join("\n"));
+
+    expect(normalized.profile.summary).toBe("专注后端开发。");
+    expect(normalized.selfReview).toBe("工程基础扎实。");
+  });
+
+  it("leaves self evaluation empty when the imported resume does not contain one", () => {
+    const normalized = resumeContentFromText("resume.txt", [
+      "张三",
+      "后端工程师",
+      "教育经历",
+      "示例大学 | 本科 | 计算机科学 | 2022 - 2026",
+    ].join("\n"));
+
+    expect(normalized.selfReview).toBe("");
   });
 
   it("coerces model object awards into strings", () => {
@@ -81,5 +106,36 @@ describe("resume content normalization", () => {
     expect(normalized.experiences[1].logo).toBe("icon:cpu");
     expect(normalized.projects[0].logo).toBe("data:image/png;base64,logo");
     expect(normalized.projects[1].logo).toBeUndefined();
+  });
+
+  it("normalizes editor settings without dropping optimization metadata", () => {
+    const metadata = { ...emptyResume, basics: { ...emptyResume.basics, name: "原始简历" } };
+    const normalized = resumeContentInputSchema.parse({
+      ...emptyResume,
+      editor: {
+        displayName: "测试简历",
+        themeConfig: { fontFamily: "Inter;}</style><script>alert(1)</script>" },
+      },
+      _tailoringBaseResume: metadata,
+    }) as ResumeContent & { _tailoringBaseResume: ResumeContent };
+
+    expect(normalized.editor?.themeConfig?.fontFamily).toBe("Inter");
+    expect(normalized._tailoringBaseResume.basics.name).toBe("原始简历");
+  });
+
+  it("drops malformed serialized editor sections before reopening the editor", () => {
+    const normalized = normalizeResumeContent({
+      ...emptyResume,
+      editor: {
+        sections: [
+          { type: "skills", content: "not-an-object" },
+          { type: "summary", content: { text: "保留" }, sortOrder: Number.NaN },
+        ] as never,
+      },
+    });
+
+    expect(normalized.editor?.sections).toEqual([
+      expect.objectContaining({ type: "summary", sortOrder: 1, content: { text: "保留" } }),
+    ]);
   });
 });

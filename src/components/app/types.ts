@@ -1,5 +1,6 @@
 import type { RedactedAiSettings } from "@/lib/ai/settings";
 import type { InterviewSessionRecord } from "@/lib/interview-service";
+import type { InterviewPreparationRecord } from "@/lib/interview-preparation";
 import type { ApplicationStatus, InterviewRound, JobAnalysis, ResumeContent } from "@/lib/types";
 
 export type JobView = {
@@ -39,21 +40,13 @@ export type ResumeVersionView = {
   updatedAt: string;
 };
 
-export type FollowUpView = {
-  id: string;
-  applicationId: string;
-  type: string;
-  content: string;
-  createdAt: string;
-};
-
 export type InitialData = {
   resume: { id: string; name: string; content: ResumeContent; updatedAt: string } | null;
   versions: ResumeVersionView[];
   jobs: JobView[];
   applications: ApplicationView[];
-  followUps: FollowUpView[];
   interviews: InterviewSessionRecord[];
+  interviewPreparations: InterviewPreparationRecord[];
   settings: {
     provider: string;
     model: string;

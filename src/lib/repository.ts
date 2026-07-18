@@ -10,6 +10,7 @@ import {
 } from "./ai/settings";
 import { getAiSettingsMaintenancePatch } from "./ai/settings-migration";
 import { DEFAULT_AI_MODEL, DEFAULT_AI_PROVIDER_ID, LEGACY_DEFAULT_AI_MODELS, getAiProvider } from "./ai/provider-registry";
+import { normalizeApplicationInterviewRound } from "./application";
 import { analyzeJobInput } from "./job-analysis";
 import { prisma } from "./db";
 import {
@@ -18,6 +19,14 @@ import {
   normalizeInterviewAnswers,
   normalizeInterviewQuestions,
 } from "./interview";
+import {
+  interviewPreparationInputSchema,
+  interviewPreparationSchema,
+  normalizeInterviewPreparation,
+  type CreateInterviewPreparationInput,
+  type InterviewPreparation,
+  type InterviewPreparationRecord,
+} from "./interview-preparation";
 import type { InterviewRepository, InterviewSessionRecord } from "./interview-service";
 import { resolveResumeContentTitle } from "./resume-naming";
 import { buildTailoredResumeVersion } from "./resume-versioning";
@@ -103,6 +112,7 @@ export async function resetAppDataToSample() {
   await ensureSchema();
   await prisma.$transaction([
     prisma.followUpLog.deleteMany(),
+    prisma.interviewPreparation.deleteMany(),
     prisma.interviewSession.deleteMany(),
     prisma.application.deleteMany(),
     prisma.resumeVersion.deleteMany(),
@@ -208,14 +218,6 @@ function isBuiltInSampleResumeVersion(versionId: string) {
 async function getDeletedSeedResumeVersionIds() {
   const rows = await prisma.$queryRawUnsafe<Array<{ id: string }>>(`SELECT "id" FROM "DeletedSeedResumeVersion"`);
   return new Set(rows.map((row) => row.id));
-}
-
-async function markDeletedSeedResumeVersion(versionId: string) {
-  if (!isBuiltInSampleResumeVersion(versionId)) return;
-  await prisma.$executeRawUnsafe(
-    `INSERT OR REPLACE INTO "DeletedSeedResumeVersion" ("id", "deletedAt") VALUES (?, CURRENT_TIMESTAMP)`,
-    versionId,
-  );
 }
 
 async function dedupeTailoredResumeVersions() {
@@ -327,6 +329,19 @@ async function ensureSchema() {
       CONSTRAINT "InterviewSession_jobId_fkey" FOREIGN KEY ("jobId") REFERENCES "Job" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
       CONSTRAINT "InterviewSession_resumeVersionId_fkey" FOREIGN KEY ("resumeVersionId") REFERENCES "ResumeVersion" ("id") ON DELETE SET NULL ON UPDATE CASCADE
     )`,
+    `CREATE TABLE IF NOT EXISTS "InterviewPreparation" (
+      "id" TEXT NOT NULL PRIMARY KEY,
+      "mode" TEXT NOT NULL DEFAULT 'comprehensive',
+      "resumeKey" TEXT NOT NULL,
+      "context" JSONB NOT NULL,
+      "content" JSONB NOT NULL,
+      "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "jobId" TEXT NOT NULL,
+      "resumeVersionId" TEXT,
+      CONSTRAINT "InterviewPreparation_jobId_fkey" FOREIGN KEY ("jobId") REFERENCES "Job" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+      CONSTRAINT "InterviewPreparation_resumeVersionId_fkey" FOREIGN KEY ("resumeVersionId") REFERENCES "ResumeVersion" ("id") ON DELETE SET NULL ON UPDATE CASCADE
+    )`,
     `CREATE TABLE IF NOT EXISTS "Settings" (
       "id" TEXT NOT NULL PRIMARY KEY DEFAULT 'singleton',
       "provider" TEXT NOT NULL DEFAULT 'openai-compatible',
@@ -394,29 +409,10 @@ async function ensureColumn(tableName: string, columnName: string, statement: st
   }
 }
 
-async function getApplicationInterviewRounds(applicationIds: string[]) {
-  if (applicationIds.length === 0) return new Map<string, InterviewRound>();
-  const placeholders = applicationIds.map(() => "?").join(", ");
-  const rows = await prisma.$queryRawUnsafe<Array<{ id: string; interviewRound: string | null }>>(
-    `SELECT "id", "interviewRound" FROM "Application" WHERE "id" IN (${placeholders})`,
-    ...applicationIds,
-  );
-
-  return new Map(rows.map((row) => [row.id, normalizeInterviewRound(row.interviewRound)]));
-}
-
-async function setApplicationInterviewRound(applicationId: string, value: InterviewRound) {
-  await prisma.$executeRawUnsafe(
-    `UPDATE "Application" SET "interviewRound" = ? WHERE "id" = ?`,
-    normalizeInterviewRound(value),
-    applicationId,
-  );
-}
-
 export async function getAppData() {
   await ensureSeedData();
 
-  const [resume, versions, jobs, applications, followUps, interviews, settings] =
+  const [resume, versions, jobs, applications, interviews, interviewPreparations, settings] =
     await Promise.all([
       prisma.resume.findFirst({ orderBy: { updatedAt: "desc" } }),
       prisma.resumeVersion.findMany({ orderBy: { updatedAt: "desc" } }),
@@ -425,15 +421,16 @@ export async function getAppData() {
         orderBy: { createdAt: "desc" },
       }),
       prisma.application.findMany({ orderBy: { updatedAt: "desc" } }),
-      prisma.followUpLog.findMany({ orderBy: { createdAt: "desc" } }),
       prisma.interviewSession.findMany({
+        orderBy: { createdAt: "desc" },
+        include: { job: true, resumeVersion: true },
+      }),
+      prisma.interviewPreparation.findMany({
         orderBy: { createdAt: "desc" },
         include: { job: true, resumeVersion: true },
       }),
       prisma.settings.findUnique({ where: { id: "singleton" } }),
     ]);
-
-  const applicationInterviewRounds = await getApplicationInterviewRounds(applications.map((application) => application.id));
 
   return {
     resume: resume
@@ -475,17 +472,11 @@ export async function getAppData() {
       stageDate: toDateInput(application.stageDate),
       nextFollowUpAt: toDateInput(application.nextFollowUpAt),
       notes: application.notes,
-      interviewRound: normalizeInterviewRound(applicationInterviewRounds.get(application.id) ?? application.interviewRound),
+      interviewRound: normalizeApplicationInterviewRound(application.status, application.interviewRound),
       updatedAt: application.updatedAt.toISOString(),
     })),
-    followUps: followUps.map((followUp) => ({
-      id: followUp.id,
-      applicationId: followUp.applicationId,
-      type: followUp.type,
-      content: followUp.content,
-      createdAt: followUp.createdAt.toISOString(),
-    })),
     interviews: interviews.map(toInterviewSessionRecord),
+    interviewPreparations: interviewPreparations.map(toInterviewPreparationRecord),
     settings: settings
       ? {
           provider: settings.provider,
@@ -803,7 +794,10 @@ export async function createJobWithApplication(input: {
 }) {
   await ensureSeedData();
   const analysis = analyzeJobInput(`${input.company} - ${input.title}\n${input.jd}`);
-  const job = await prisma.job.create({
+  const applicationStatus = input.applicationStatus ?? "READY";
+  const interviewRound = normalizeApplicationInterviewRound(applicationStatus, input.interviewRound);
+  const stageDate = input.stageDate ?? input.appliedAt ?? null;
+  const created = await prisma.job.create({
     data: {
       company: input.company || analysis.company,
       title: input.title || analysis.title,
@@ -814,36 +808,32 @@ export async function createJobWithApplication(input: {
       deadline: input.deadline ? new Date(input.deadline) : null,
       tags: ["实习"],
       analysis,
+      applications: {
+        create: {
+          status: applicationStatus,
+          interviewRound,
+          appliedAt: input.appliedAt
+            ? new Date(input.appliedAt)
+            : applicationStatus === "APPLIED"
+              ? stageDate
+                ? new Date(stageDate)
+                : new Date()
+              : null,
+          stageDate: stageDate ? new Date(stageDate) : null,
+          nextFollowUpAt: input.nextFollowUpAt ? new Date(input.nextFollowUpAt) : null,
+          notes:
+            input.notes ||
+            (applicationStatus === "APPLIED"
+              ? "已加入投递跟进。"
+              : "新岗位，等待匹配优化。"),
+        },
+      },
     },
+    include: { applications: true },
   });
-
-  const applicationStatus = input.applicationStatus ?? "READY";
-  const interviewRound = applicationStatus === "INTERVIEW" ? normalizeInterviewRound(input.interviewRound) : "";
-  const stageDate = input.stageDate ?? input.appliedAt ?? null;
-  const application = await prisma.application.create({
-    data: {
-      jobId: job.id,
-      status: applicationStatus,
-      appliedAt: input.appliedAt
-        ? new Date(input.appliedAt)
-        : applicationStatus === "APPLIED"
-          ? stageDate
-            ? new Date(stageDate)
-            : new Date()
-          : null,
-      stageDate: stageDate ? new Date(stageDate) : null,
-      nextFollowUpAt: input.nextFollowUpAt ? new Date(input.nextFollowUpAt) : null,
-      notes:
-        input.notes ||
-        (applicationStatus === "APPLIED"
-          ? "已加入投递跟进。"
-          : "新岗位，等待匹配优化。"),
-    },
-  });
-
-  await setApplicationInterviewRound(application.id, interviewRound);
-
-  return { job, application: { ...application, interviewRound } };
+  const { applications: [application], ...job } = created;
+  if (!application) throw new Error("岗位创建后未生成投递记录。");
+  return { job, application };
 }
 
 export async function updateApplication(input: {
@@ -858,8 +848,13 @@ export async function updateApplication(input: {
   await ensureSchema();
   const existingApplication = await prisma.application.findUnique({
     where: { id: input.id },
-    select: { status: true, appliedAt: true },
+    select: { status: true, appliedAt: true, interviewRound: true },
   });
+  const effectiveStatus = input.status ?? existingApplication?.status;
+  const interviewRound = normalizeApplicationInterviewRound(
+    effectiveStatus,
+    input.interviewRound ?? existingApplication?.interviewRound,
+  );
   const application = await prisma.application.update({
     where: { id: input.id },
     data: {
@@ -875,6 +870,7 @@ export async function updateApplication(input: {
       nextFollowUpAt: input.nextFollowUpAt ? new Date(input.nextFollowUpAt) : input.nextFollowUpAt,
       notes: input.notes,
       resumeVersionId: input.resumeVersionId,
+      interviewRound,
       appliedAt:
         input.status === "APPLIED" && !existingApplication?.appliedAt
           ? input.stageDate
@@ -883,16 +879,7 @@ export async function updateApplication(input: {
           : undefined,
     },
   });
-  const existingRound = (await getApplicationInterviewRounds([input.id])).get(input.id) ?? "";
-  const interviewRound =
-    input.status === "INTERVIEW"
-      ? normalizeInterviewRound((input.interviewRound ?? existingRound) || "FIRST")
-      : input.status
-        ? ""
-        : normalizeInterviewRound(input.interviewRound ?? existingRound);
-  await setApplicationInterviewRound(input.id, interviewRound);
-
-  return { ...application, interviewRound };
+  return application;
 }
 
 export async function updateJobWithApplication(input: {
@@ -912,7 +899,16 @@ export async function updateJobWithApplication(input: {
   interviewRound?: InterviewRound;
 }) {
   await ensureSchema();
-  const interviewRound = input.status === "INTERVIEW" ? normalizeInterviewRound(input.interviewRound) : "";
+  const existingApplication = await prisma.application.findUnique({
+    where: { id: input.applicationId },
+    select: { jobId: true, status: true, interviewRound: true },
+  });
+  if (existingApplication?.jobId !== input.jobId) throw new Error("投递记录不属于该岗位。");
+  const effectiveStatus = input.status ?? existingApplication?.status;
+  const interviewRound = normalizeApplicationInterviewRound(
+    effectiveStatus,
+    input.interviewRound ?? existingApplication?.interviewRound,
+  );
   const [job, application] = await prisma.$transaction([
     prisma.job.update({
       where: { id: input.jobId },
@@ -937,34 +933,29 @@ export async function updateJobWithApplication(input: {
         stageDate: input.stageDate ? new Date(input.stageDate) : input.stageDate,
         nextFollowUpAt: input.nextFollowUpAt ? new Date(input.nextFollowUpAt) : input.nextFollowUpAt,
         notes: input.notes,
+        interviewRound,
       },
     }),
   ]);
-
-  await setApplicationInterviewRound(application.id, interviewRound);
-
-  return { job, application: { ...application, interviewRound } };
+  return { job, application };
 }
 
 export async function deleteJobWithApplications(jobId: string) {
-  await prisma.followUpLog.deleteMany({ where: { application: { jobId } } });
-  await prisma.application.deleteMany({ where: { jobId } });
-  await prisma.interviewSession.deleteMany({ where: { jobId } });
-  await prisma.resumeVersion.updateMany({ where: { jobId }, data: { jobId: null } });
+  await ensureSchema();
   return prisma.job.delete({ where: { id: jobId } });
 }
 
 export async function deleteResumeVersion(versionId: string) {
   await ensureSchema();
-  await markDeletedSeedResumeVersion(versionId);
-  await prisma.application.updateMany({
-    where: { resumeVersionId: versionId },
-    data: { resumeVersionId: null },
-  });
-  await prisma.interviewSession.updateMany({
-    where: { resumeVersionId: versionId },
-    data: { resumeVersionId: null },
-  });
+  if (isBuiltInSampleResumeVersion(versionId)) {
+    return prisma.$transaction(async (transaction) => {
+      await transaction.$executeRawUnsafe(
+        `INSERT OR REPLACE INTO "DeletedSeedResumeVersion" ("id", "deletedAt") VALUES (?, CURRENT_TIMESTAMP)`,
+        versionId,
+      );
+      return transaction.resumeVersion.delete({ where: { id: versionId } });
+    });
+  }
   return prisma.resumeVersion.delete({ where: { id: versionId } });
 }
 
@@ -978,14 +969,6 @@ export async function deleteOptimizedResumeVersions() {
     .map((version) => version.id);
   if (!versionIds.length) return { count: 0 };
 
-  await prisma.application.updateMany({
-    where: { resumeVersionId: { in: versionIds } },
-    data: { resumeVersionId: null },
-  });
-  await prisma.interviewSession.updateMany({
-    where: { resumeVersionId: { in: versionIds } },
-    data: { resumeVersionId: null },
-  });
   return prisma.resumeVersion.deleteMany({ where: { id: { in: versionIds } } });
 }
 
@@ -1053,10 +1036,50 @@ export const interviewSessionRepository: InterviewRepository = {
 
   async clearSessions() {
     const result = await prisma.interviewSession.deleteMany();
-    await prisma.job.deleteMany({ where: { source: INTERVIEW_DRAFT_JOB_SOURCE } });
+    await removeUnusedInterviewDraftJob();
     return result.count;
   },
 };
+
+export async function createInterviewPreparationRecord(
+  input: CreateInterviewPreparationInput,
+  content: InterviewPreparation,
+) {
+  await ensureSeedData();
+  const jobId = input.jobId || await ensureInterviewDraftJob(input.jd);
+  const context = interviewPreparationInputSchema.parse(input);
+  const record = await prisma.interviewPreparation.create({
+    data: {
+      jobId,
+      resumeVersionId: input.resumeVersionId,
+      resumeKey: input.resumeKey,
+      mode: input.focus,
+      context: toJsonInput(context),
+      content: toJsonInput(interviewPreparationSchema.parse(content)),
+    },
+    include: { job: true, resumeVersion: true },
+  });
+  return toInterviewPreparationRecord(record);
+}
+
+export async function getInterviewPreparationRecord(id: string) {
+  await ensureSeedData();
+  const record = await findStoredInterviewPreparation(id);
+  return record ? toInterviewPreparationRecord(record) : null;
+}
+
+export async function deleteInterviewPreparationRecord(id: string) {
+  await ensureSeedData();
+  await prisma.interviewPreparation.delete({ where: { id } });
+  await removeUnusedInterviewDraftJob();
+}
+
+export async function clearInterviewPreparationRecords() {
+  await ensureSeedData();
+  const result = await prisma.interviewPreparation.deleteMany();
+  await removeUnusedInterviewDraftJob();
+  return result.count;
+}
 
 const INTERVIEW_DRAFT_JOB_ID = "interview-draft-job";
 const INTERVIEW_DRAFT_JOB_SOURCE = "INTERVIEW_ASSISTANT";
@@ -1080,8 +1103,11 @@ async function ensureInterviewDraftJob(jd: string) {
 }
 
 async function removeUnusedInterviewDraftJob() {
-  const remaining = await prisma.interviewSession.count({ where: { jobId: INTERVIEW_DRAFT_JOB_ID } });
-  if (!remaining) await prisma.job.deleteMany({ where: { id: INTERVIEW_DRAFT_JOB_ID } });
+  const [sessions, preparations] = await Promise.all([
+    prisma.interviewSession.count({ where: { jobId: INTERVIEW_DRAFT_JOB_ID } }),
+    prisma.interviewPreparation.count({ where: { jobId: INTERVIEW_DRAFT_JOB_ID } }),
+  ]);
+  if (!sessions && !preparations) await prisma.job.deleteMany({ where: { id: INTERVIEW_DRAFT_JOB_ID } });
 }
 
 type StoredInterviewSession = NonNullable<Awaited<ReturnType<typeof findStoredInterviewSession>>>;
@@ -1157,11 +1183,42 @@ function attachTailoringBaseResume(
   } as ResumeContent;
 }
 
+type StoredInterviewPreparation = NonNullable<Awaited<ReturnType<typeof findStoredInterviewPreparation>>>;
+
+async function findStoredInterviewPreparation(id: string) {
+  return prisma.interviewPreparation.findUnique({
+    where: { id },
+    include: { job: true, resumeVersion: true },
+  });
+}
+
+function toInterviewPreparationRecord(record: StoredInterviewPreparation): InterviewPreparationRecord {
+  const rawContext = isRecord(record.context) ? record.context : {};
+  const context = interviewPreparationInputSchema.parse({
+    jd: stringValue(rawContext.jd) || record.job.jd,
+    resumeName: stringValue(rawContext.resumeName) || record.resumeVersion?.name || "历史简历",
+    resume: rawContext.resume ?? record.resumeVersion?.content ?? null,
+    focus: rawContext.focus ?? record.mode,
+    locale: rawContext.locale ?? "zh-CN",
+  });
+  return {
+    id: record.id,
+    jobId: record.jobId,
+    resumeVersionId: record.resumeVersionId,
+    resumeKey: record.resumeKey,
+    mode: context.focus,
+    context,
+    content: normalizeInterviewPreparation(record.content),
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
+  };
+}
+
 function cleanJobLabel(value?: string | null) {
   const text = value?.trim() ?? "";
   if (!text) return "";
   if (/待|未知|未识别|目标公司|目标岗位/.test(text)) return "";
-  return text.length > 32 ? "" : text;
+  return text.length > 100 ? "" : text;
 }
 
 function deriveResumeVersionName(content: ResumeContent) {
@@ -1172,10 +1229,6 @@ export function toDateInput(value: Date | string | null) {
   if (!value) return null;
   const date = typeof value === "string" ? new Date(value) : value;
   return date.toISOString().slice(0, 10);
-}
-
-function normalizeInterviewRound(value: unknown): InterviewRound {
-  return value === "FIRST" || value === "SECOND" || value === "THIRD" || value === "HR" ? value : "";
 }
 
 function toStoredAiSettings(settings: {

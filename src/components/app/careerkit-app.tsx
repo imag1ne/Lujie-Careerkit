@@ -12,6 +12,7 @@ import type { RedactedAiSettings } from "@/lib/ai/settings";
 import { aiReadinessMessage, isAiReady, isResumeImportAiReady } from "@/lib/ai/readiness";
 import type { ApplicationStatus, JobAnalysis, ResumeContent, ResumeOptimizationMeta } from "@/lib/types";
 import type { InterviewSessionRecord } from "@/lib/interview-service";
+import type { InterviewPreparationRecord } from "@/lib/interview-preparation";
 import { cn } from "@/lib/utils";
 import { ResumeWorkbench, type ResumeSaveTarget } from "@/components/resume/resume-workbench";
 import {
@@ -22,7 +23,6 @@ import {
 import { DashboardWorkspace } from "@/components/dashboard/dashboard-workspace";
 import { InterviewWorkspace } from "@/components/interview/interview-workspace";
 import { SettingsView } from "@/components/settings/settings-view";
-import { inferJobIdentity } from "@/lib/job-identity";
 import { buildDashboardSummary, getDashboardDueDate } from "@/lib/dashboard";
 import { AI_ROUTE_WARMUP_PATHS, warmAiRoutes } from "@/lib/ai-route-prewarm";
 import {
@@ -83,7 +83,7 @@ export function CareerKitApp({
   const [applications, setApplications] = useState(initialData.applications);
   const [versions, setVersions] = useState(initialData.versions);
   const [interviewSessions, setInterviewSessions] = useState(initialData.interviews);
-  const [, setSelectedJobId] = useState(initialData.jobs[0]?.id ?? "");
+  const [interviewPreparations, setInterviewPreparations] = useState(initialData.interviewPreparations);
   const [appSettings, setAppSettings] = useState(initialData.settings);
   const [aiSettings, setAiSettings] = useState<RedactedAiSettings | null>(initialData.settings?.ai ?? null);
   const [toast, setToast] = useState("");
@@ -93,6 +93,7 @@ export function CareerKitApp({
   const [pipelineAddOpen, setPipelineAddOpen] = useState(false);
   const [matchVersionId, setMatchVersionId] = useState<string | undefined>(readMatchVersionIdFromLocation());
   const [interviewSessionId, setInterviewSessionId] = useState<string | undefined>(readInterviewSessionIdFromLocation());
+  const [interviewPreparationId, setInterviewPreparationId] = useState<string | undefined>(readInterviewPreparationIdFromLocation());
   const [resumeOptimizationVersionId, setResumeOptimizationVersionId] = useState(readResumeOptimizationVersionIdFromLocation());
   const [resumeOptimizationResult, setResumeOptimizationResult] = useState<ResumeOptimizationView | null>(null);
   const [matchResetKey, setMatchResetKey] = useState(0);
@@ -142,6 +143,7 @@ export function CareerKitApp({
       if (!optimizedVersionId) setResumeOptimizationResult(null);
       setMatchVersionId(readMatchVersionIdFromLocation());
       setInterviewSessionId(readInterviewSessionIdFromLocation());
+      setInterviewPreparationId(readInterviewPreparationIdFromLocation());
     };
 
     window.addEventListener("popstate", handlePopState);
@@ -174,11 +176,12 @@ export function CareerKitApp({
     setResumeOptimizationResult(null);
     setMatchVersionId(undefined);
     setInterviewSessionId(undefined);
+    setInterviewPreparationId(undefined);
     setOptimizedMenuOpen(false);
     setInterviewMenuOpen(false);
     setPipelineAddOpen(false);
     const nextPath = pathnameForNavKey(key);
-    if (window.location.pathname !== nextPath) {
+    if (`${window.location.pathname}${window.location.search}` !== nextPath) {
       window.history.pushState(null, "", nextPath);
     }
   }, []);
@@ -214,12 +217,34 @@ export function CareerKitApp({
     setResumeOptimizationResult(null);
     setMatchVersionId(undefined);
     setInterviewSessionId(sessionId);
+    setInterviewPreparationId(undefined);
     setInterviewMenuOpen(false);
     window.history.pushState(null, "", `/interview?session=${encodeURIComponent(sessionId)}`);
   }, []);
 
   const upsertInterviewSession = useCallback((session: InterviewSessionRecord) => {
     setInterviewSessions((current) => [session, ...current.filter((item) => item.id !== session.id)]);
+    setInterviewPreparationId(undefined);
+    setInterviewSessionId(session.id);
+  }, []);
+
+  const openInterviewPreparationFromHeader = useCallback((preparationId: string) => {
+    setActive("interview");
+    setResumeMode("library");
+    setResumeEditorVersionId(undefined);
+    setResumeOptimizationVersionId(undefined);
+    setResumeOptimizationResult(null);
+    setMatchVersionId(undefined);
+    setInterviewSessionId(undefined);
+    setInterviewPreparationId(preparationId);
+    setInterviewMenuOpen(false);
+    window.history.pushState(null, "", `/interview?preparation=${encodeURIComponent(preparationId)}`);
+  }, []);
+
+  const upsertInterviewPreparation = useCallback((record: InterviewPreparationRecord) => {
+    setInterviewPreparations((current) => [record, ...current.filter((item) => item.id !== record.id)]);
+    setInterviewSessionId(undefined);
+    setInterviewPreparationId(record.id);
   }, []);
 
   async function deleteInterviewSession(sessionId: string) {
@@ -237,18 +262,39 @@ export function CareerKitApp({
     }
   }
 
-  async function clearInterviewSessions() {
-    if (!window.confirm(`清空 ${interviewSessions.length} 条模拟面试记录？此操作不可撤销。`)) return;
+  async function deleteInterviewPreparation(preparationId: string) {
     try {
-      const response = await fetch("/api/interviews", { method: "DELETE" });
-      if (!response.ok) throw new Error("清空模拟面试失败。");
+      const response = await fetch(`/api/interviews/preparation/${preparationId}`, { method: "DELETE" });
+      if (!response.ok) throw new Error("删除面试复习资料失败。");
+      setInterviewPreparations((current) => current.filter((record) => record.id !== preparationId));
+      if (interviewPreparationId === preparationId) {
+        setInterviewPreparationId(undefined);
+        window.history.pushState(null, "", "/interview");
+      }
+      setToast("面试复习资料已删除。");
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "删除面试复习资料失败。");
+    }
+  }
+
+  async function clearInterviewRecords() {
+    const total = interviewPreparations.length + interviewSessions.length;
+    if (!window.confirm(`清空 ${total} 条面试复习资料与模拟面试记录？此操作不可撤销。`)) return;
+    try {
+      const responses = await Promise.all([
+        fetch("/api/interviews/preparation", { method: "DELETE" }),
+        fetch("/api/interviews", { method: "DELETE" }),
+      ]);
+      if (responses.some((response) => !response.ok)) throw new Error("清空面试记录失败。");
+      setInterviewPreparations([]);
       setInterviewSessions([]);
       setInterviewMenuOpen(false);
+      setInterviewPreparationId(undefined);
       setInterviewSessionId(undefined);
       window.history.pushState(null, "", "/interview");
-      setToast("已清空全部模拟面试记录。");
+      setToast("已清空面试复习资料与模拟面试记录。");
     } catch (error) {
-      setToast(error instanceof Error ? error.message : "清空模拟面试失败。");
+      setToast(error instanceof Error ? error.message : "清空面试记录失败。");
     }
   }
 
@@ -261,6 +307,7 @@ export function CareerKitApp({
     setApplications(nextData.applications);
     setVersions(nextData.versions);
     setInterviewSessions(nextData.interviews);
+    setInterviewPreparations(nextData.interviewPreparations);
     setAppSettings(nextData.settings);
     setAiSettings(nextData.settings?.ai ?? null);
     setResumeEditorVersionId(undefined);
@@ -268,6 +315,7 @@ export function CareerKitApp({
     setResumeOptimizationResult(null);
     setMatchVersionId(undefined);
     setInterviewSessionId(undefined);
+    setInterviewPreparationId(undefined);
     setMatchResetKey((key) => key + 1);
     setToast("本地数据已清空，并恢复示例数据。");
     navigateTo("dashboard");
@@ -349,13 +397,17 @@ export function CareerKitApp({
     const confirmed = window.confirm("删除这份原简历？删除后它会从简历库隐藏，你仍可新建其他简历。");
     if (!confirmed) return;
     const blank = emptyResume();
-    setResume(blank);
     startTransition(async () => {
-      const result = (await postJson("/api/resume", { content: blank })) as {
-        resume: { updatedAt?: string };
-      };
-      setResumeUpdatedAt(result.resume.updatedAt ?? new Date().toISOString());
-      setToast("原简历已删除。");
+      try {
+        const result = (await postJson("/api/resume", { content: blank })) as {
+          resume: { updatedAt?: string };
+        };
+        setResume(blank);
+        setResumeUpdatedAt(result.resume.updatedAt ?? new Date().toISOString());
+        setToast("原简历已删除。");
+      } catch (error) {
+        setToast(`删除失败：${formatRequestError(error)}`);
+      }
     });
   }
 
@@ -366,17 +418,21 @@ export function CareerKitApp({
     const deletedIds = new Set([versionId]);
 
     startTransition(async () => {
-      const response = await fetch(`/api/resume-versions/${versionId}`, { method: "DELETE" });
-      if (!response.ok) throw new Error(await response.text());
-      setVersions((current) => current.filter((item) => item.id !== versionId));
-      setApplications((current) =>
-        current.map((application) =>
-          application.resumeVersionId === versionId ? { ...application, resumeVersionId: null } : application,
-        ),
-      );
-      resetMatchIfDeleted(deletedIds);
-      setOptimizedMenuOpen(false);
-      setToast("简历已删除。");
+      try {
+        const response = await fetch(`/api/resume-versions/${versionId}`, { method: "DELETE" });
+        if (!response.ok) throw new Error(await response.text());
+        setVersions((current) => current.filter((item) => item.id !== versionId));
+        setApplications((current) =>
+          current.map((application) =>
+            application.resumeVersionId === versionId ? { ...application, resumeVersionId: null } : application,
+          ),
+        );
+        resetMatchIfDeleted(deletedIds);
+        setOptimizedMenuOpen(false);
+        setToast("简历已删除。");
+      } catch (error) {
+        setToast(`删除失败：${formatRequestError(error)}`);
+      }
     });
   }
 
@@ -387,20 +443,24 @@ export function CareerKitApp({
     if (!confirmed) return;
 
     startTransition(async () => {
-      const response = await fetch("/api/resume-versions?scope=optimized", { method: "DELETE" });
-      if (!response.ok) throw new Error(await response.text());
-      const result = (await response.json()) as { deletedCount?: number };
-      setVersions((current) => current.filter((version) => !optimizedIds.has(version.id)));
-      setApplications((current) =>
-        current.map((application) =>
-          application.resumeVersionId && optimizedIds.has(application.resumeVersionId)
-            ? { ...application, resumeVersionId: null }
-            : application,
-        ),
-      );
-      resetMatchIfDeleted(optimizedIds);
-      setOptimizedMenuOpen(false);
-      setToast(`已清空 ${result.deletedCount ?? optimizedIds.size} 个优化版本。`);
+      try {
+        const response = await fetch("/api/resume-versions?scope=optimized", { method: "DELETE" });
+        if (!response.ok) throw new Error(await response.text());
+        const result = (await response.json()) as { deletedCount?: number };
+        setVersions((current) => current.filter((version) => !optimizedIds.has(version.id)));
+        setApplications((current) =>
+          current.map((application) =>
+            application.resumeVersionId && optimizedIds.has(application.resumeVersionId)
+              ? { ...application, resumeVersionId: null }
+              : application,
+          ),
+        );
+        resetMatchIfDeleted(optimizedIds);
+        setOptimizedMenuOpen(false);
+        setToast(`已清空 ${result.deletedCount ?? optimizedIds.size} 个优化版本。`);
+      } catch (error) {
+        setToast(`清空失败：${formatRequestError(error)}`);
+      }
     });
   }
 
@@ -425,26 +485,29 @@ export function CareerKitApp({
     }
 
     startTransition(async () => {
-      const result = (await postJson("/api/jobs", {
-        company,
-        title,
-        city: String(formData.get("city") ?? "").trim() || "待填写",
-        source: String(formData.get("source") ?? "").trim() || "企业官网",
-        deadline: String(formData.get("deadline") ?? "") || null,
-        link: String(formData.get("link") ?? ""),
-        jd: jd || notes || `${company} ${title}，暂未补充完整 JD。`,
-        applicationStatus,
-        interviewRound,
-        stageDate: String(formData.get("stageDate") ?? "") || null,
-        nextFollowUpAt: String(formData.get("nextFollowUpAt") ?? "") || null,
-        notes,
-      })) as { job: JobView; application: ApplicationView };
-      const job = normalizeJob(result.job);
-      setJobs((current) => [job, ...current]);
-      setApplications((current) => [normalizeApplication(result.application), ...current]);
-      setSelectedJobId(job.id);
-      setToast(applicationStatus === "APPLIED" ? "投递岗位已加入跟进。" : "岗位已加入匹配优化。");
-      form.reset();
+      try {
+        const result = (await postJson("/api/jobs", {
+          company,
+          title,
+          city: String(formData.get("city") ?? "").trim() || "待填写",
+          source: String(formData.get("source") ?? "").trim() || "企业官网",
+          deadline: String(formData.get("deadline") ?? "") || null,
+          link: String(formData.get("link") ?? ""),
+          jd: jd || notes || `${company} ${title}，暂未补充完整 JD。`,
+          applicationStatus,
+          interviewRound,
+          stageDate: String(formData.get("stageDate") ?? "") || null,
+          nextFollowUpAt: String(formData.get("nextFollowUpAt") ?? "") || null,
+          notes,
+        })) as { job: JobView; application: ApplicationView };
+        const job = normalizeJob(result.job);
+        setJobs((current) => [job, ...current]);
+        setApplications((current) => [normalizeApplication(result.application), ...current]);
+        setToast(applicationStatus === "APPLIED" ? "投递岗位已加入跟进。" : "岗位已加入匹配优化。");
+        form.reset();
+      } catch (error) {
+        setToast(`岗位保存失败：${formatRequestError(error)}`);
+      }
     });
   }
 
@@ -453,10 +516,9 @@ export function CareerKitApp({
     if (!jd) throw new Error("请先粘贴职位描述 / 任职要求。");
     if (!isAiReady(aiSettings)) throw new Error(aiReadinessMessage(aiSettings));
 
-    const identity = inferJobIdentity(jd);
     const result = (await postJson("/api/jobs", {
-      company: identity.company,
-      title: identity.title,
+      company: "待填写公司",
+      title: "待分析岗位",
       city: "待填写",
       source: "JD匹配优化",
       deadline: null,
@@ -473,7 +535,6 @@ export function CareerKitApp({
 
     setJobs((current) => [job, ...current]);
     setApplications((current) => [application, ...current]);
-    setSelectedJobId(job.id);
 
     let tailored: {
       analysis: JobAnalysis;
@@ -486,7 +547,7 @@ export function CareerKitApp({
       tailored = (await postJson("/api/ai/resume-tailor", {
         jobId: job.id,
         applicationId: application.id,
-        jd: `${identity.company} - ${identity.title}\n${jd}`,
+        jd,
         resumeVersionId: input.resumeVersionId,
         resumeContent: input.resumeContent,
         preferences: input.preferences,
@@ -525,7 +586,10 @@ export function CareerKitApp({
     setApplications((current) =>
       current.map((item) => (item.id === application.id ? { ...item, resumeVersionId: version.id } : item)),
     );
-    setToast(tailored.message ?? `${identity.title} 的优化后简历已生成。`);
+    setToast(
+      tailored.message ??
+        `${cleanOptimizationLabel(tailored.analysis.title) || "目标岗位"}的优化后简历已生成。`,
+    );
 
     return {
       job: {
@@ -694,6 +758,7 @@ export function CareerKitApp({
             optimizedMenuOpen={optimizedMenuOpen}
             setOptimizedMenuOpen={setOptimizedMenuOpen}
             interviewSessions={interviewSessions}
+            interviewPreparations={interviewPreparations}
             interviewMenuOpen={interviewMenuOpen}
             setInterviewMenuOpen={setInterviewMenuOpen}
             onAddApplication={() => setPipelineAddOpen(true)}
@@ -701,8 +766,10 @@ export function CareerKitApp({
             onDeleteResumeVersion={deleteResumeVersion}
             onDeleteOptimizedResumeVersions={deleteOptimizedResumeVersions}
             onOpenInterviewSession={openInterviewSessionFromHeader}
+            onOpenInterviewPreparation={openInterviewPreparationFromHeader}
             onDeleteInterviewSession={deleteInterviewSession}
-            onClearInterviewSessions={clearInterviewSessions}
+            onDeleteInterviewPreparation={deleteInterviewPreparation}
+            onClearInterviewSessions={clearInterviewRecords}
           />
 
           {active === "dashboard" && (
@@ -781,12 +848,14 @@ export function CareerKitApp({
           )}
           {active === "interview" && (
             <InterviewWorkspace
-              key={interviewSessionId ?? "setup"}
+              key={interviewSessionId ?? interviewPreparationId ?? "setup"}
               versions={versions}
               resume={resume}
               mainResumeName={initialData.resume?.name ?? buildResumeDisplayName(resume, "原简历")}
               targetSessionId={interviewSessionId}
+              targetPreparationId={interviewPreparationId}
               onSessionUpsert={upsertInterviewSession}
+              onPreparationUpsert={upsertInterviewPreparation}
               onOpenResume={openResumeEditorFromMatch}
               aiReady={isAiReady(aiSettings)}
               aiMessage={aiReadinessMessage(aiSettings)}
@@ -868,6 +937,11 @@ function readInterviewSessionIdFromLocation() {
   return new URLSearchParams(window.location.search).get("session") ?? undefined;
 }
 
+function readInterviewPreparationIdFromLocation() {
+  if (typeof window === "undefined" || window.location.pathname !== "/interview") return undefined;
+  return new URLSearchParams(window.location.search).get("preparation") ?? undefined;
+}
+
 async function postJson(url: string, body: unknown, method = "POST") {
   const response = await fetch(url, {
     method,
@@ -915,7 +989,7 @@ function cleanOptimizationLabel(value?: string | null) {
   const text = value?.trim() ?? "";
   if (!text) return "";
   if (/待|未知|未识别|目标公司|目标岗位/.test(text)) return "";
-  return text.length > 32 ? "" : text;
+  return text.length > 100 ? "" : text;
 }
 
 function emptyResume(): ResumeContent {

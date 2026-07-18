@@ -1,5 +1,6 @@
 import type { JsonValue, ResumeContent, SerializedResumeSection } from "@/lib/types";
 import { normalizeResumeContent } from "@/lib/resume-content";
+import { normalizeResumeTheme } from "@/lib/resume-theme";
 import { generateId } from "@/lib/utils";
 import type {
   CertificationsContent,
@@ -14,18 +15,6 @@ import type {
   WorkExperienceContent,
 } from "@/types/resume";
 
-const DEFAULT_RESUME_THEME = {
-  primaryColor: "#1a1a2e",
-  accentColor: "#e94560",
-  fontFamily: "Inter",
-  fontSize: "medium",
-  logoSize: "medium" as const,
-  lineSpacing: 1.5,
-  margin: { top: 20, right: 24, bottom: 20, left: 24 },
-  sectionSpacing: 16,
-  avatarStyle: "oneInch" as const,
-};
-
 export function contentToJadeResume(rawContent: ResumeContent): Resume {
   const content = normalizeResumeContent(rawContent);
   const now = new Date();
@@ -34,10 +23,6 @@ export function contentToJadeResume(rawContent: ResumeContent): Resume {
   const skills = content.skills ?? [];
   const customSections = content.customSections ?? [];
   const editor = content.editor ?? {};
-  const selfEvaluationText = [content.profile.summary, content.selfReview]
-    .map((item) => item.trim())
-    .filter(Boolean)
-    .join("\n");
 
   const generatedSections: ResumeSection[] = [
     section<PersonalInfoContent>(resumeId, "personal_info", "个人信息", 0, {
@@ -86,9 +71,16 @@ export function contentToJadeResume(rawContent: ResumeContent): Resume {
       })),
     }),
     section<SummaryContent>(resumeId, "self_evaluation", "自我评价", 6, {
-      text: selfEvaluationText,
+      text: content.selfReview,
     }),
   ];
+
+  if (content.profile.summary) {
+    generatedSections.splice(1, 0, section<SummaryContent>(resumeId, "summary", "个人简介", 1, {
+      text: content.profile.summary,
+    }));
+    generatedSections.forEach((item, index) => { item.sortOrder = index; });
+  }
 
   if (skills.length > 0) {
     generatedSections.push(
@@ -124,7 +116,7 @@ export function contentToJadeResume(rawContent: ResumeContent): Resume {
     isDefault: true,
     createdAt: now,
     updatedAt: now,
-    themeConfig: mergeResumeTheme(editor.themeConfig),
+    themeConfig: normalizeResumeTheme(editor.themeConfig),
     sections,
   };
 }
@@ -190,19 +182,7 @@ export function jadeResumeToContent(resume: Resume): ResumeContent {
       title: section.title,
       content: section.content.items.map(formatCustomItem).filter(Boolean).join("\n\n"),
     })).filter((item) => item.title && item.content),
-    selfReview: selfEvaluation?.text ?? customSections[0]?.content.items[0]?.description ?? "",
-  };
-}
-
-function mergeResumeTheme(patch?: NonNullable<ResumeContent["editor"]>["themeConfig"]) {
-  const theme = patch ?? {};
-  return {
-    ...DEFAULT_RESUME_THEME,
-    ...theme,
-    margin: {
-      ...DEFAULT_RESUME_THEME.margin,
-      ...(theme.margin ?? {}),
-    },
+    selfReview: selfEvaluation?.text ?? "",
   };
 }
 
@@ -401,6 +381,7 @@ function mergeEditorSection(saved: ResumeSection, generated?: ResumeSection): Re
         },
       };
     }
+    case "summary":
     case "self_evaluation":
       return {
         ...saved,
